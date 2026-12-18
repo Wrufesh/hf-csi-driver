@@ -3,6 +3,7 @@ package webhook
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
@@ -28,7 +29,7 @@ func TestBuildSidecarResources_Defaults(t *testing.T) {
 	if got, want := r.Requests[corev1.ResourceCPU], resource.MustParse("10m"); got.Cmp(want) != 0 {
 		t.Fatalf("default cpu request: got %s, want %s", got.String(), want.String())
 	}
-	if got, want := r.Requests[corev1.ResourceMemory], resource.MustParse("32Mi"); got.Cmp(want) != 0 {
+	if got, want := r.Requests[corev1.ResourceMemory], resource.MustParse("2Gi"); got.Cmp(want) != 0 {
 		t.Fatalf("default memory request: got %s, want %s", got.String(), want.String())
 	}
 	if len(r.Limits) != 0 {
@@ -117,7 +118,7 @@ func TestResourcesMergeMax_TakesMaxAndIsOrderIndependent(t *testing.T) {
 // request > limit (apiserver would reject the pod). We clamp request down
 // to the limit and log a warning.
 func TestBuildSidecarResources_RequestClampedToLimit(t *testing.T) {
-	// memoryLimit: 16Mi is smaller than the default 32Mi request.
+	// memoryLimit: 16Mi is smaller than the default 2Gi request.
 	r := buildFromOverrides(driver.MountResources{
 		MemoryLimit: quantityPtr("16Mi"),
 	})
@@ -228,7 +229,7 @@ func TestEnsureTerminationGracePeriod_EqualMinIsKept(t *testing.T) {
 // the same admission patch.
 func TestInjectSidecar_SetsGracePeriodAndAnnotation(t *testing.T) {
 	pod := &corev1.Pod{Spec: corev1.PodSpec{TerminationGracePeriodSeconds: ptr.To[int64](0)}}
-	injectSidecar(pod, Config{SidecarImage: "test:latest"}, 1, driver.MountResources{})
+	injectSidecar(pod, Config{SidecarImage: "test:latest"}, 1, driver.MountResources{}, false)
 	if pod.Spec.TerminationGracePeriodSeconds == nil ||
 		*pod.Spec.TerminationGracePeriodSeconds != MinTerminationGracePeriodSeconds {
 		t.Fatalf("want grace=%d after injection, got %v", MinTerminationGracePeriodSeconds, pod.Spec.TerminationGracePeriodSeconds)
@@ -246,7 +247,7 @@ func TestInjectSidecar_SetsGracePeriodAndAnnotation(t *testing.T) {
 // (unkillable D-state). Pin the injected env to the enforced grace.
 func TestInjectSidecar_PassesRaisedGraceToSidecar(t *testing.T) {
 	pod := &corev1.Pod{Spec: corev1.PodSpec{TerminationGracePeriodSeconds: ptr.To[int64](0)}}
-	injectSidecar(pod, Config{SidecarImage: "test:latest"}, 1, driver.MountResources{})
+	injectSidecar(pod, Config{SidecarImage: "test:latest"}, 1, driver.MountResources{}, false)
 
 	var sc *corev1.Container
 	for i := range pod.Spec.InitContainers {
@@ -257,6 +258,7 @@ func TestInjectSidecar_PassesRaisedGraceToSidecar(t *testing.T) {
 	}
 	if sc == nil {
 		t.Fatalf("sidecar container %q was not injected", SidecarContainerName)
+		return
 	}
 
 	graceEnv, found := "", false
@@ -276,7 +278,7 @@ func TestInjectSidecar_PassesRaisedGraceToSidecar(t *testing.T) {
 
 func TestInjectSidecar_PassesLogFormatToSidecar(t *testing.T) {
 	pod := &corev1.Pod{}
-	injectSidecar(pod, Config{SidecarImage: "test:latest", SidecarLogFormat: "json"}, 1, driver.MountResources{})
+	injectSidecar(pod, Config{SidecarImage: "test:latest", SidecarLogFormat: "json"}, 1, driver.MountResources{}, false)
 
 	var sc *corev1.Container
 	for i := range pod.Spec.InitContainers {
@@ -287,6 +289,7 @@ func TestInjectSidecar_PassesLogFormatToSidecar(t *testing.T) {
 	}
 	if sc == nil {
 		t.Fatalf("sidecar container %q was not injected", SidecarContainerName)
+		return
 	}
 
 	for _, e := range sc.Env {
@@ -315,11 +318,69 @@ func TestScanHFCSIVolumes_ReturnsLogFormatFromVolumeAttributes(t *testing.T) {
 		},
 	}}}
 
-	count, _, logFormat := (&Injector{}).scanHFCSIVolumes(context.Background(), pod, "hub")
+	count, _, logFormat, _ := (&Injector{}).scanHFCSIVolumes(context.Background(), pod, "hub")
 	if count != 1 {
 		t.Fatalf("want 1 HF CSI volume, got %d", count)
 	}
 	if logFormat != "json" {
 		t.Fatalf("want logFormat=json, got %q", logFormat)
+	}
+}
+
+func TestScanHFCSIVolumes_ReadOnlyDetection(t *testing.T) {
+	inline := func(readOnly *bool, attrs map[string]string) corev1.Volume {
+		return corev1.Volume{Name: "v", VolumeSource: corev1.VolumeSource{CSI: &corev1.CSIVolumeSource{
+			Driver: CSIDriverName, ReadOnly: readOnly, VolumeAttributes: attrs,
+		}}}
+	}
+	cases := []struct {
+		name        string
+		vol         corev1.Volume
+		allReadOnly bool
+	}{
+		{"writable bucket", inline(nil, map[string]string{"sourceType": "bucket"}), false},
+		{"csi readOnly", inline(ptr.To(true), map[string]string{"sourceType": "bucket"}), true},
+		{"repo source", inline(nil, map[string]string{"sourceType": "repo"}), true},
+		{"mountFlags read-only", inline(nil, map[string]string{"sourceType": "bucket", "mountFlags": "uid=1000, read-only"}), true},
+		{"mountFlags other", inline(nil, map[string]string{"sourceType": "bucket", "mountFlags": "advanced-writes"}), false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := &corev1.Pod{Spec: corev1.PodSpec{Volumes: []corev1.Volume{tc.vol}}}
+			count, _, _, allReadOnly := (&Injector{}).scanHFCSIVolumes(context.Background(), pod, "hub")
+			if count != 1 {
+				t.Fatalf("want 1 HF CSI volume, got %d", count)
+			}
+			if allReadOnly != tc.allReadOnly {
+				t.Fatalf("want allReadOnly=%v, got %v", tc.allReadOnly, allReadOnly)
+			}
+		})
+	}
+}
+
+func TestInjectSidecar_MetricsPort(t *testing.T) {
+	baseArgs := []string{"--tmp-dir=" + TmpVolumeMountPath, "--expected-mounts=2"}
+	cases := []struct {
+		port      int
+		wantArgs  []string
+		wantPorts []corev1.ContainerPort
+	}{
+		{port: 0, wantArgs: baseArgs},
+		{
+			port:      9184,
+			wantArgs:  append(append([]string{}, baseArgs...), "--metrics-addr=0.0.0.0:9184"),
+			wantPorts: []corev1.ContainerPort{{Name: SidecarMetricsPortName, ContainerPort: 9184, Protocol: corev1.ProtocolTCP}},
+		},
+	}
+	for _, tc := range cases {
+		pod := &corev1.Pod{}
+		injectSidecar(pod, Config{SidecarImage: "test:latest", SidecarMetricsPort: tc.port}, 2, driver.MountResources{}, false)
+		sc := pod.Spec.InitContainers[0]
+		if !reflect.DeepEqual(sc.Args, tc.wantArgs) {
+			t.Errorf("port %d: want args %v, got %v", tc.port, tc.wantArgs, sc.Args)
+		}
+		if !reflect.DeepEqual(sc.Ports, tc.wantPorts) {
+			t.Errorf("port %d: want ports %v, got %v", tc.port, tc.wantPorts, sc.Ports)
+		}
 	}
 }

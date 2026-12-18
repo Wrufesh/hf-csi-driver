@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -29,11 +30,18 @@ const (
 	// TmpVolumeMountPath is the mount path of the tmp volume inside the sidecar.
 	TmpVolumeMountPath = "/hf-csi-tmp"
 
+	// SidecarMetricsPortName names the sidecar's metrics port (15 characters at most).
+	SidecarMetricsPortName = "hfmount-metrics"
+
 	// volumeAttrMountMode opts a volume out of sidecar injection when set to
 	// "mountpod". Must stay in sync with pkg/driver: volumeCtxMountMode.
-	volumeAttrMountMode = "mountMode"
-	volumeAttrLogFormat = "logFormat"
-	mountModeMountPod   = "mountpod"
+	volumeAttrMountMode  = "mountMode"
+	volumeAttrLogFormat  = "logFormat"
+	volumeAttrSourceType = "sourceType"
+	// volumeAttrMountFlags carries comma-separated hf-mount flags for inline
+	// volumes. Must stay in sync with pkg/driver: volumeCtxMountFlags.
+	volumeAttrMountFlags = "mountFlags"
+	mountModeMountPod    = "mountpod"
 )
 
 // mergeMaxResources combines another per-volume hint into dst by taking, per
@@ -69,6 +77,10 @@ type Config struct {
 
 	// SidecarLogFormat is the optional RUST_LOG_FORMAT value for the sidecar mounter.
 	SidecarLogFormat string
+
+	// SidecarMetricsPort is the port the sidecar serves its Prometheus cache
+	// metrics on. 0 disables them.
+	SidecarMetricsPort int
 }
 
 // Injector is a mutating admission webhook handler that injects the hf-mount
@@ -98,7 +110,7 @@ func (i *Injector) Handle(ctx context.Context, req admission.Request) admission.
 
 	// Count HF CSI volumes (inline or PV-backed) and collect sidecar hints
 	// from their volumeAttributes.
-	volumeCount, resources, sidecarLogFormat := i.scanHFCSIVolumes(ctx, pod, req.Namespace)
+	volumeCount, resources, sidecarLogFormat, allReadOnly := i.scanHFCSIVolumes(ctx, pod, req.Namespace)
 	if volumeCount == 0 {
 		return admission.Allowed("no HF CSI volumes")
 	}
@@ -115,7 +127,7 @@ func (i *Injector) Handle(ctx context.Context, req admission.Request) admission.
 	if config.SidecarLogFormat == "" {
 		config.SidecarLogFormat = sidecarLogFormat
 	}
-	injectSidecar(pod, config, volumeCount, resources)
+	injectSidecar(pod, config, volumeCount, resources, allReadOnly)
 
 	marshaledPod, err := json.Marshal(pod)
 	if err != nil {
@@ -127,12 +139,14 @@ func (i *Injector) Handle(ctx context.Context, req admission.Request) admission.
 
 // scanHFCSIVolumes returns the number of HF CSI volumes in the pod that
 // require sidecar injection (inline ephemeral or PV-backed via PVC), plus
-// sidecar hints collected from their volumeAttributes. Volumes explicitly
+// sidecar hints collected from their volumeAttributes and whether every such
+// volume is read-only (repos are structurally read-only). Volumes explicitly
 // opted out via mountMode=mountpod are skipped.
-func (i *Injector) scanHFCSIVolumes(ctx context.Context, pod *corev1.Pod, namespace string) (int, driver.MountResources, string) {
+func (i *Injector) scanHFCSIVolumes(ctx context.Context, pod *corev1.Pod, namespace string) (int, driver.MountResources, string, bool) {
 	count := 0
 	var resources driver.MountResources
 	var logFormat string
+	allReadOnly := true
 	for _, vol := range pod.Spec.Volumes {
 		switch {
 		case vol.CSI != nil && vol.CSI.Driver == CSIDriverName:
@@ -141,6 +155,9 @@ func (i *Injector) scanHFCSIVolumes(ctx context.Context, pod *corev1.Pod, namesp
 				continue
 			}
 			count++
+			if !volumeIsReadOnly(vol.CSI.ReadOnly, attrs) {
+				allReadOnly = false
+			}
 			mergeMaxResources(&resources, driver.ParseMountResources(attrs))
 			if logFormat == "" {
 				logFormat = attrs[volumeAttrLogFormat]
@@ -152,6 +169,10 @@ func (i *Injector) scanHFCSIVolumes(ctx context.Context, pod *corev1.Pod, namesp
 					continue
 				}
 				count++
+				ro := vol.PersistentVolumeClaim.ReadOnly || pv.Spec.CSI.ReadOnly || pvMountOptionsReadOnly(pv)
+				if !volumeIsReadOnly(&ro, attrs) {
+					allReadOnly = false
+				}
 				mergeMaxResources(&resources, driver.ParseMountResources(attrs))
 				if logFormat == "" {
 					logFormat = attrs[volumeAttrLogFormat]
@@ -159,7 +180,37 @@ func (i *Injector) scanHFCSIVolumes(ctx context.Context, pod *corev1.Pod, namesp
 			}
 		}
 	}
-	return count, resources, logFormat
+	return count, resources, logFormat, allReadOnly
+}
+
+// volumeIsReadOnly reports whether an HF CSI volume can never write: either
+// explicitly read-only, mounted with the read-only hf-mount flag, or backed
+// by a repo source (always read-only).
+func volumeIsReadOnly(readOnly *bool, attrs map[string]string) bool {
+	if readOnly != nil && *readOnly {
+		return true
+	}
+	if attrs[volumeAttrSourceType] == "repo" {
+		return true
+	}
+	for _, flag := range strings.Split(attrs[volumeAttrMountFlags], ",") {
+		if strings.TrimSpace(flag) == "read-only" {
+			return true
+		}
+	}
+	return false
+}
+
+// pvMountOptionsReadOnly reports whether the PV's mountOptions force the
+// mount read-only. The driver passes each option to hf-mount as "--<option>",
+// so "read-only" is the only spelling that yields a read-only mount.
+func pvMountOptionsReadOnly(pv *corev1.PersistentVolume) bool {
+	for _, opt := range pv.Spec.MountOptions {
+		if opt == "read-only" {
+			return true
+		}
+	}
+	return false
 }
 
 // resolvePVFromPVC returns the PV backing the given PVC if (and only if) it
