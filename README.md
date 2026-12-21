@@ -206,6 +206,12 @@ spec:
         - name: hf-data
           mountPath: /data
           readOnly: true
+          # Strongly recommended with mountMode: mountpod. If the FUSE daemon
+          # dies (OOM, crash), the driver recreates the mount pod and re-binds
+          # the volume on the host — HostToContainer lets the repaired mount
+          # propagate into this running container. Without it the container
+          # keeps a dead mount (ENOTCONN) until the pod is recreated.
+          mountPropagation: HostToContainer
   volumes:
     - name: hf-data
       persistentVolumeClaim:
@@ -232,16 +238,29 @@ Configured in `volumeAttributes` of the PV's CSI section:
 | `tokenKey` | no | `token` | Key in the Secret to use as the HF token |
 | `mountFlags` | no | | Comma-separated hf-mount flags for inline ephemeral volumes (e.g. `advanced-writes,uid=1000`) |
 | `memoryLimit` | no | | Memory limit for the injected `hf-mount` sidecar (e.g. `2Gi`). Requires the admission webhook. |
-| `memoryRequest` | no | `32Mi` | Memory request for the injected `hf-mount` sidecar (e.g. `128Mi`). Requires the admission webhook. |
+| `memoryRequest` | no | `2Gi` (writable) / `128Mi` (read-only) | Memory request for the injected `hf-mount` sidecar (e.g. `256Mi`). Requires the admission webhook. |
 | `cpuLimit` | no | | CPU limit for the injected `hf-mount` sidecar (e.g. `1`, `500m`). Requires the admission webhook. |
 | `cpuRequest` | no | `10m` | CPU request for the injected `hf-mount` sidecar (e.g. `100m`). Requires the admission webhook. |
 
 ### Sidecar resources
 
+> **Upgrade note:** writable (bucket) volumes now default to a **2Gi** memory
+> request for the FUSE daemon container (mount pod or injected sidecar),
+> matching the measured worst-case write-pipeline footprint under a stalled
+> upload. Read-only volumes — including all repo sources — keep a small
+> 128Mi request and are unaffected (a volume counts as read-only when it sets
+> `readOnly: true`, `mountFlags: read-only`, or `sourceType: repo`). If
+> existing writable workloads were sized against the old 32Mi default, either
+> resize the nodes, set an explicit `memoryRequest` volumeAttribute on those
+> volumes, or change the defaults cluster-wide with the chart values
+> `hfMount.defaultMemoryRequest` / `hfMount.defaultMemoryRequestReadOnly`
+> (flags `--default-memory-request` / `--default-memory-request-read-only` on
+> both the node plugin and the webhook).
+
 When the admission webhook is enabled, the `hf-mount` FUSE sidecar is injected
-into every pod using an HF CSI volume. By default it ships with modest
-requests (`cpu: 10m`, `memory: 32Mi`) and **no limits**, which can let the
-cache grow unbounded and trigger node memory pressure under heavy traffic. Use
+into every pod using an HF CSI volume. By default it ships with a `10m` CPU
+request, the memory request described above, and **no limits**, which can let
+the cache grow unbounded and trigger node memory pressure under heavy traffic. Use
 the `memoryLimit` / `memoryRequest` / `cpuLimit` / `cpuRequest`
 `volumeAttributes` to cap it — values are standard Kubernetes quantity strings
 (e.g. `"2Gi"`, `"500m"`).
@@ -284,6 +303,65 @@ volumeAttributes:
   mountFlags: "advanced-writes,uid=1000"
 ```
 
+Without an `fsGroup` or `uid`, the mount is owned by the sidecar user (65534) and
+remote entries are reported `0755`/`0644`, so only root can write. When the
+container user is not known up front (arbitrary images), make remote entries
+world-writable instead (hf-mount >= v0.10.0):
+
+```yaml
+volumeAttributes:
+  sourceType: bucket
+  sourceId: username/my-bucket
+  mountFlags: "advanced-writes,dir-mode=0777,file-mode=0666"
+```
+
+## Cache metrics
+
+hf-mount can serve its local disk cache counters (hits, misses, and the bytes
+of each) in the Prometheus text format. The series are
+`hf_mount_cache_{hits,misses,hit_bytes,miss_bytes}_total`, labelled with the
+volume `source` and the `cache` layer. See the
+[hf-mount README](https://github.com/huggingface/hf-mount#options) for what
+each counter measures.
+
+**Sidecar mode.** Set the chart value `hfMount.metricsPort` (flag
+`--sidecar-metrics-port` on the webhook). The webhook then starts every
+injected sidecar with `--metrics-addr=0.0.0.0:<port>` and declares the
+container port `hfmount-metrics`. One sidecar serves the series of all the
+HF CSI volumes of its pod.
+
+```yaml
+hfMount:
+  metricsPort: 9184
+```
+
+Scrape it with a `PodMonitor` (Prometheus Operator) that selects your workload
+pods:
+
+```yaml
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: hf-mount
+spec:
+  selector:
+    matchLabels:
+      app: my-app
+  podMetricsEndpoints:
+    - port: hfmount-metrics
+```
+
+The port is opened in the pod network namespace, so pick one the workload
+containers do not use. A bind failure is logged by the sidecar and the mounts
+keep working without metrics. The sidecar image must be hf-mount v0.15.0 or later
+(the chart default): an older sidecar rejects the flag and the pod never
+starts.
+
+**Mount-pod mode** (`mountMode: mountpod`). Each volume runs its own hf-mount
+process: pass the flag in the volume's mount options
+(`metrics-addr=0.0.0.0:<port>`). Mount pods use the host network by default
+(`hfMount.hostNetwork`), so give each volume on a node a different port.
+
 ## Building
 
 ```bash
@@ -296,6 +374,25 @@ make build
 # Tests
 make test
 ```
+
+## Startup taint (fresh nodes)
+
+On a freshly-launched node the driver registers with kubelet 35–80 s after the node becomes
+schedulable; any pod with an HF volume scheduled in that window gets `FailedMount: driver name
+hf.csi.huggingface.co not found`. To close the window, taint nodes at registration and let the
+driver lift the taint once it is ready (the same pattern as `ebs.csi.aws.com/agent-not-ready`):
+
+1. Have node bootstrap add `hf.csi.huggingface.co/agent-not-ready:NoSchedule` — kubelet
+   `registerWithTaints` in the kubelet configuration, or your node provisioner's template taints.
+2. Install the chart with `--set startupTaint.enabled=true` (key configurable via
+   `startupTaint.key`). This passes `--startup-taint-key` to the node plugin and grants it
+   `csinodes get` + `nodes get/patch`.
+
+The plugin polls its own `CSINode` entry and removes the taint only after kubelet lists the
+driver, so a `NodePublishVolume` on that node is guaranteed to reach a live driver. Polling is
+every 2s with a 3s per-request deadline, so the taint lifts within a few seconds of registration
+even when the plugin comes up before node networking does. The DaemonSet itself tolerates every
+taint, so it still schedules onto tainted nodes.
 
 ## Node-layer hardening
 
